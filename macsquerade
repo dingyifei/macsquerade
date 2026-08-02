@@ -1,0 +1,556 @@
+#!/usr/bin/env bash
+#
+# macsquerade — change the WiFi MAC address and IP TTL on macOS.
+#
+# Subcommands:
+#   mac …       manage the WiFi MAC address (see `mac --help`):
+#                 mac --random [--vendor]  set a random MAC
+#                 mac --stock              restore the original/factory MAC
+#                 mac --set [<MAC>]        set a designated MAC (prompts if omitted)
+#                 mac --show               print interface + current/original MACs
+#   ttl …       manage the IP TTL / hop limit:
+#                 ttl <N>                  set IPv4 TTL + IPv6 hop limit to N
+#                 ttl --show               print current IPv4 TTL + IPv6 hop limit
+#                 ttl --stock              restore the stock TTL (64)
+#
+# Run with no arguments for an interactive menu, or use the subcommands above.
+# See --help for details.
+#
+# --- MAC background (validated on Apple Silicon / macOS 26) ------------------
+#   * Changing a WiFi MAC must happen RIGHT AFTER toggling the interface power
+#     off->on, before it associates to an access point. Doing it while connected
+#     fails with "ioctl (SIOCAIFADDR): Can't assign requested address".
+#   * macOS validates the address: the first octet must be unicast (LSB = 0) and
+#     locally-administered (2nd LSB = 1) -> first octet & 0x03 == 0x02, i.e. its
+#     second hex digit is one of 2,6,A,E. Other first octets are often rejected.
+#     This is why "some random addresses don't work". The --random mode forces
+#     these bits so generated addresses are always accepted.
+#   * The change does NOT survive a reboot (a reboot restores the factory MAC).
+#   * macOS "Private Wi-Fi Address" is OS-managed per-network and may re-override
+#     a manual MAC when the interface associates. There is no clean CLI to disable
+#     it; turn it off per-network in System Settings > Wi-Fi if the spoof reverts.
+#
+# --- TTL background ----------------------------------------------------------
+#   * Sets the IPv4 TTL (net.inet.ip.ttl) AND the IPv6 hop limit
+#     (net.inet6.ip6.hlim) via `sudo sysctl -w`. No interface-timing dance is
+#     needed (unlike the MAC change) — it applies immediately.
+#   * Common use: set TTL to 65 to defeat carrier hotspot/tethering detection.
+#     A packet leaves the laptop at 65, the phone decrements it to 64, so the
+#     carrier sees 64 — the value it expects from the phone using data directly.
+#   * Ephemeral: a reboot restores the stock TTL (64). Re-run after rebooting.
+
+set -euo pipefail
+
+VERSION="1.0.0"
+
+# ---------------------------------------------------------------------------
+# Output helpers
+# ---------------------------------------------------------------------------
+if [[ -t 1 ]]; then
+  C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'
+  C_RED=$'\033[31m'; C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'; C_BLUE=$'\033[34m'
+else
+  C_RESET=''; C_BOLD=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_BLUE=''
+fi
+
+info()  { printf '%s\n' "${C_BLUE}==>${C_RESET} $*"; }
+ok()    { printf '%s\n' "${C_GREEN}✓${C_RESET} $*"; }
+warn()  { printf '%s\n' "${C_YELLOW}!${C_RESET} $*" >&2; }
+err()   { printf '%s\n' "${C_RED}✗${C_RESET} $*" >&2; }
+die()   { err "$*"; exit 1; }
+
+# ---------------------------------------------------------------------------
+# State (cached original MAC, machine-local — never committed)
+# ---------------------------------------------------------------------------
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/macsquerade"
+
+# GUI mode (native AppleScript dialogs instead of terminal I/O + sudo). Set by
+# the `--gui` flag; used by the SwiftBar menu so actions never open a Terminal.
+GUI=0
+
+orig_file() { printf '%s/%s.original' "$STATE_DIR" "$1"; }
+
+# A small set of real, well-known vendor OUIs for --vendor mode. These are
+# globally-administered (the LAA bit is 0), so macOS MAY reject some of them;
+# that's the documented trade-off of looking like a real device.
+VENDOR_OUIS=(
+  "AC:DE:48"  # Apple
+  "F0:18:98"  # Apple
+  "3C:22:FB"  # Apple
+  "00:1B:21"  # Intel
+  "00:1A:2B"  # Intel
+  "B8:27:EB"  # Raspberry Pi Foundation
+)
+
+# ---------------------------------------------------------------------------
+# Core helpers
+# ---------------------------------------------------------------------------
+
+# Detect the WiFi interface from networksetup; fall back to en0.
+detect_iface() {
+  local iface
+  iface=$(networksetup -listallhardwareports 2>/dev/null \
+    | awk '/Hardware Port: Wi-Fi/{getline; if ($1=="Device:") print $2}')
+  printf '%s\n' "${iface:-en0}"
+}
+
+# Current MAC currently bound to the interface (the spoofed one, if any).
+current_mac() {
+  ifconfig "$1" 2>/dev/null | awk '/[[:space:]]ether /{print $2; exit}'
+}
+
+# Factory/hardware MAC as macOS reports it.
+factory_mac() {
+  networksetup -getmacaddress "$1" 2>/dev/null \
+    | awk '/Ethernet Address:/{print $3}'
+}
+
+# Save the original MAC the first time we ever touch this interface, so --stock
+# can restore it without a reboot. Capture factory if available, else current.
+cache_original() {
+  local iface="$1" file fmac
+  file=$(orig_file "$iface")
+  [[ -f "$file" ]] && return 0
+  mkdir -p "$STATE_DIR"
+  fmac=$(factory_mac "$iface")
+  [[ -z "$fmac" ]] && fmac=$(current_mac "$iface")
+  if [[ -n "$fmac" ]]; then
+    printf '%s\n' "$fmac" > "$file"
+    info "Cached original MAC for $iface: ${C_BOLD}$fmac${C_RESET}"
+  fi
+}
+
+cached_original() {
+  local file; file=$(orig_file "$1")
+  [[ -f "$file" ]] && cat "$file" || true
+}
+
+# Lowercase + validate MAC syntax. Returns the normalized MAC on stdout.
+normalize_mac() {
+  local mac="${1//-/:}"
+  mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
+  if [[ ! "$mac" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]]; then
+    return 1
+  fi
+  printf '%s\n' "$mac"
+}
+
+# Warn (do not block) if a MAC is likely to be rejected by macOS.
+check_mac_quality() {
+  local first="0x${1:0:2}"
+  if (( (first & 0x01) != 0 )); then
+    warn "First octet ${1:0:2} is a multicast address (odd) — macOS will likely reject it."
+  elif (( (first & 0x02) == 0 )); then
+    warn "First octet ${1:0:2} is globally-administered — macOS may reject it. Locally-administered (2,6,a,e…) is safest."
+  fi
+}
+
+# Random byte 0-255 from /dev/urandom.
+rand_byte() {
+  od -An -N1 -tu1 /dev/urandom | tr -d ' \n'
+}
+
+# Generate a random, macOS-valid MAC (unicast + locally-administered).
+rand_mac() {
+  local b0
+  b0=$(( ( $(rand_byte) & 0xFC ) | 0x02 ))   # clear LSB (unicast), set LAA bit
+  printf '%02x:%02x:%02x:%02x:%02x:%02x\n' \
+    "$b0" "$(rand_byte)" "$(rand_byte)" "$(rand_byte)" "$(rand_byte)" "$(rand_byte)"
+}
+
+# Generate a random MAC using a real vendor OUI prefix.
+vendor_mac() {
+  local oui idx
+  idx=$(( $(rand_byte) % ${#VENDOR_OUIS[@]} ))
+  oui="${VENDOR_OUIS[$idx]}"
+  printf '%s:%02x:%02x:%02x\n' "$oui" "$(rand_byte)" "$(rand_byte)" "$(rand_byte)" \
+    | tr 'A-F' 'a-f'
+}
+
+# The critical bit: toggle power off->on, then set the MAC immediately, before
+# the interface associates to an AP. sudo is pre-authenticated so a password
+# prompt can't introduce a delay between power-on and the ifconfig call.
+apply_mac() {
+  local iface="$1" mac="$2" cur
+
+  if (( GUI )); then apply_mac_gui "$iface" "$mac"; return; fi
+
+  cache_original "$iface"
+
+  info "Setting ${C_BOLD}$iface${C_RESET} MAC to ${C_BOLD}$mac${C_RESET}"
+  if ! sudo -v; then
+    die "sudo authentication required to change the MAC address."
+  fi
+
+  networksetup -setairportpower "$iface" off
+  networksetup -setairportpower "$iface" on
+  if ! sudo ifconfig "$iface" ether "$mac" 2>/tmp/macsquerade.err; then
+    err "ifconfig failed: $(cat /tmp/macsquerade.err)"
+    rm -f /tmp/macsquerade.err
+    die "macOS rejected the address (try again, or pick a different MAC)."
+  fi
+  rm -f /tmp/macsquerade.err
+
+  cur=$(current_mac "$iface")
+  if [[ "$cur" == "$mac" ]]; then
+    ok "MAC is now ${C_BOLD}$cur${C_RESET}"
+    warn "This does not survive a reboot, and macOS 'Private Wi-Fi Address' may"
+    warn "revert it when the interface re-associates. Disable it per-network in"
+    warn "System Settings > Wi-Fi > (network) > Details if the change reverts."
+  else
+    warn "Interface reports $cur (expected $mac) — it may have re-associated and reverted."
+  fi
+}
+
+restore_stock() {
+  local iface="$1" orig
+  orig=$(cached_original "$iface")
+  if [[ -z "$orig" ]]; then
+    orig=$(factory_mac "$iface")
+    local cur; cur=$(current_mac "$iface")
+    if [[ -z "$orig" || "$orig" == "$cur" ]]; then
+      if (( GUI )); then
+        gui_info "MAC already at the factory address (${cur:-unknown}). Nothing to do."
+      else
+        info "No cached original and current MAC already matches the factory address."
+        info "A reboot always restores the factory MAC. Nothing to do."
+      fi
+      return 0
+    fi
+    warn "No cached original found; using factory MAC reported by macOS: $orig"
+  fi
+  apply_mac "$iface" "$orig"
+}
+
+show_status() {
+  local iface="$1"
+  printf '%s\n' "${C_BOLD}Interface:${C_RESET}      $iface"
+  printf '%s\n' "${C_BOLD}Current MAC:${C_RESET}    $(current_mac "$iface")"
+  printf '%s\n' "${C_BOLD}Factory MAC:${C_RESET}    $(factory_mac "$iface")"
+  printf '%s\n' "${C_BOLD}Cached original:${C_RESET} $(cached_original "$iface" || true)"
+}
+
+# ---------------------------------------------------------------------------
+# TTL helpers (IPv4 net.inet.ip.ttl + IPv6 net.inet6.ip6.hlim)
+# ---------------------------------------------------------------------------
+TTL_STOCK=64   # macOS default; a reboot always restores this.
+
+get_ttl4() { sysctl -n net.inet.ip.ttl 2>/dev/null; }
+get_ttl6() { sysctl -n net.inet6.ip6.hlim 2>/dev/null; }
+
+show_ttl() {
+  printf '%s\n' "${C_BOLD}IPv4 TTL:${C_RESET}       $(get_ttl4)"
+  printf '%s\n' "${C_BOLD}IPv6 hop limit:${C_RESET} $(get_ttl6)"
+}
+
+# Set both the IPv4 TTL and the IPv6 hop limit. Ephemeral (resets on reboot).
+apply_ttl() {
+  local ttl="$1"
+  if [[ ! "$ttl" =~ ^[0-9]+$ ]] || (( ttl < 1 || ttl > 255 )); then
+    die "Invalid TTL: '$ttl' (must be an integer 1-255)."
+  fi
+
+  info "Setting IPv4 TTL and IPv6 hop limit to ${C_BOLD}$ttl${C_RESET}"
+  if ! sudo -v; then
+    die "sudo authentication required to change the TTL."
+  fi
+
+  sudo sysctl -w net.inet.ip.ttl="$ttl" >/dev/null \
+    || die "Failed to set net.inet.ip.ttl."
+  sudo sysctl -w net.inet6.ip6.hlim="$ttl" >/dev/null \
+    || die "Failed to set net.inet6.ip6.hlim."
+
+  if [[ "$(get_ttl4)" == "$ttl" && "$(get_ttl6)" == "$ttl" ]]; then
+    ok "TTL is now ${C_BOLD}$ttl${C_RESET} (IPv4 + IPv6)"
+    warn "This does not survive a reboot — re-run after restarting."
+  else
+    warn "TTL readback mismatch: IPv4=$(get_ttl4) IPv6=$(get_ttl6) (expected $ttl)."
+  fi
+}
+
+restore_ttl() { apply_ttl "$TTL_STOCK"; }
+
+confirm() {
+  local reply
+  read -r -p "$1 [y/N] " reply
+  [[ "$reply" =~ ^[Yy]$ ]]
+}
+
+# ---------------------------------------------------------------------------
+# GUI helpers (native AppleScript dialogs — used in --gui / SwiftBar mode)
+# ---------------------------------------------------------------------------
+# Prompt for text. Echoes the entered value; returns non-zero if cancelled.
+gui_prompt() {
+  local prompt="$1" default="${2:-}"
+  osascript -e "text returned of (display dialog \"$prompt\" default answer \"$default\" with title \"macsquerade\" with icon note)" 2>/dev/null
+}
+
+# Ask to proceed. Returns 0 on "Apply", non-zero on "Cancel".
+gui_confirm() {
+  osascript -e "button returned of (display dialog \"$1\" with title \"macsquerade\" buttons {\"Cancel\", \"Apply\"} default button \"Apply\")" >/dev/null 2>&1
+}
+
+# Transient success/info banner (Notification Center).
+gui_info() {
+  osascript -e "display notification \"$1\" with title \"macsquerade\"" >/dev/null 2>&1 || true
+}
+
+# Blocking error dialog so failures aren't silently lost in the background.
+gui_error() {
+  osascript -e "display dialog \"$1\" with title \"macsquerade\" buttons {\"OK\"} default button \"OK\" with icon stop" >/dev/null 2>&1 || true
+}
+
+# GUI counterpart of apply_mac: elevate via AppleScript's admin dialog and run
+# the whole power-toggle + ifconfig sequence in ONE elevated shell so the auth
+# prompt happens up front and can't inject a delay mid-sequence (which would let
+# the interface re-associate before the MAC is set). $iface/$mac are validated.
+apply_mac_gui() {
+  local iface="$1" mac="$2" cur shcmd out
+  cache_original "$iface"
+
+  shcmd="networksetup -setairportpower $iface off; networksetup -setairportpower $iface on; ifconfig $iface ether $mac"
+  if ! out=$(osascript -e "do shell script \"$shcmd\" with administrator privileges" 2>&1); then
+    case "$out" in
+      *"User canceled"*|*"-128"*) exit 0 ;;   # auth dialog dismissed — no-op
+      *) gui_error "Failed to set MAC to $mac. macOS may have rejected the address — try again or pick a different MAC."; exit 1 ;;
+    esac
+  fi
+
+  cur=$(current_mac "$iface")
+  if [[ "$cur" == "$mac" ]]; then
+    gui_info "MAC is now $cur"
+  else
+    gui_error "Interface reports $cur (expected $mac). It may have re-associated and reverted, or macOS 'Private Wi-Fi Address' overrode it — disable it per-network in System Settings > Wi-Fi."
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Interactive menu
+# ---------------------------------------------------------------------------
+interactive_menu() {
+  local iface="$1" choice mac ttl
+  show_status "$iface"
+  show_ttl
+  echo
+  echo "What would you like to do?"
+  echo "  ${C_BOLD}MAC${C_RESET}"
+  echo "   1) Random MAC (locally-administered — most compatible)"
+  echo "   2) Random MAC (vendor-OUI style — looks like a real device)"
+  echo "   3) Restore stock/original MAC"
+  echo "   4) Set a designated MAC"
+  echo "  ${C_BOLD}TTL${C_RESET}"
+  echo "   6) Set TTL to 65 (hotspot/tethering bypass)"
+  echo "   7) Set a custom TTL"
+  echo "   8) Restore stock TTL (64)"
+  echo "  ${C_BOLD}Other${C_RESET}"
+  echo "   5) Show status (refresh)"
+  echo "   q) Quit"
+  read -r -p "Choice: " choice
+  case "$choice" in
+    1) mac=$(rand_mac); info "Generated $mac"; confirm "Apply this MAC?" && apply_mac "$iface" "$mac" ;;
+    2) mac=$(vendor_mac); info "Generated $mac"; confirm "Apply this MAC?" && apply_mac "$iface" "$mac" ;;
+    3) confirm "Restore the original MAC?" && restore_stock "$iface" ;;
+    4) read -r -p "Enter MAC (e.g. 02:11:22:33:44:55): " mac
+       mac=$(normalize_mac "$mac") || die "Invalid MAC format."
+       check_mac_quality "$mac"
+       confirm "Apply $mac?" && apply_mac "$iface" "$mac" ;;
+    5) show_status "$iface"; show_ttl ;;
+    6) confirm "Set TTL to 65?" && apply_ttl 65 ;;
+    7) read -r -p "Enter TTL (1-255): " ttl
+       confirm "Apply TTL $ttl?" && apply_ttl "$ttl" ;;
+    8) confirm "Restore stock TTL (64)?" && restore_ttl ;;
+    q|Q) ;;
+    *) die "Unknown choice: $choice" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# SwiftBar menu-bar plugin renderer
+# ---------------------------------------------------------------------------
+# Emits a SwiftBar (https://github.com/swiftbar/SwiftBar) menu when this script
+# is symlinked into the SwiftBar plugin folder (see `install.sh --swiftbar`).
+# Status reads need no sudo, so the bar refreshes on its own; the action items
+# re-invoke this script via $0 with --gui so they use native dialogs instead of
+# opening a Terminal.
+render_swiftbar() {
+  local iface cur fac ttl4 self="$0"
+  iface=$(detect_iface)
+  cur=$(current_mac "$iface")
+  fac=$(factory_mac "$iface")
+  ttl4=$(get_ttl4)
+
+  local spoofed=0
+  [[ -n "$fac" && -n "$cur" && "$cur" != "$fac" ]] && spoofed=1
+
+  # Menu-bar title: antenna icon, with a "*" when MAC is spoofed or TTL != stock.
+  if (( spoofed )) || [[ -n "$ttl4" && "$ttl4" != "$TTL_STOCK" ]]; then
+    echo "MAC* | sfimage=antenna.radiowaves.left.and.right"
+  else
+    echo "| sfimage=antenna.radiowaves.left.and.right"
+  fi
+  echo "---"
+  echo "Interface: $iface | font=Menlo"
+  echo "Current MAC: ${cur:-?} | font=Menlo"
+  echo "Factory MAC: ${fac:-?} | font=Menlo"
+  echo "IPv4 TTL: ${ttl4:-?} | font=Menlo"
+  echo "---"
+  echo "Random MAC | bash=\"$self\" param1=mac param2=--random param3=--gui refresh=true"
+  echo "Random MAC (vendor) | bash=\"$self\" param1=mac param2=--random param3=--vendor param4=--gui refresh=true"
+  echo "Set custom MAC… | bash=\"$self\" param1=mac param2=--set param3=--gui refresh=true"
+  echo "Restore stock MAC | bash=\"$self\" param1=mac param2=--stock param3=--gui refresh=true"
+  echo "---"
+  echo "Set TTL 65 (hotspot bypass) | bash=\"$self\" param1=ttl param2=65 terminal=true refresh=true"
+  echo "Restore stock TTL ($TTL_STOCK) | bash=\"$self\" param1=ttl param2=--stock terminal=true refresh=true"
+  echo "---"
+  echo "Open interactive menu… | bash=\"$self\" param1=interactive terminal=true"
+  echo "Refresh | refresh=true"
+}
+
+# ---------------------------------------------------------------------------
+# Usage
+# ---------------------------------------------------------------------------
+usage() {
+  cat <<EOF
+${C_BOLD}macsquerade${C_RESET} — change the WiFi MAC address and IP TTL on macOS
+
+${C_BOLD}USAGE${C_RESET}
+  macsquerade                            interactive menu (MAC + TTL)
+
+  ${C_BOLD}MAC${C_RESET}
+  macsquerade mac --random               set a random locally-administered MAC (most compatible)
+  macsquerade mac --random --vendor      set a random MAC using a real vendor OUI prefix
+  macsquerade mac --stock                restore the original/factory MAC
+  macsquerade mac --set <MAC>            set a designated MAC (e.g. 02:11:22:33:44:55)
+  macsquerade mac --set                  prompt for a MAC interactively, then set it
+  macsquerade mac --show                 show interface + current/factory/original MACs
+  macsquerade mac --interface <if>       override the auto-detected WiFi interface
+  macsquerade mac … --gui                use native GUI dialogs (no terminal); SwiftBar uses this
+
+  ${C_BOLD}TTL${C_RESET}
+  macsquerade ttl <N>                    set IPv4 TTL + IPv6 hop limit (e.g. 65 for hotspot bypass)
+  macsquerade ttl --show                 show current IPv4 TTL + IPv6 hop limit
+  macsquerade ttl --stock                restore stock TTL (64)
+
+  macsquerade --version                  print version
+  macsquerade -h | --help                this help
+
+${C_BOLD}MAC NOTES${C_RESET}
+  * Requires sudo (to run 'ifconfig ether'). You'll be prompted once.
+  * A valid macOS MAC has a unicast + locally-administered first octet
+    (second hex digit in 2,6,a,e). --random enforces this automatically;
+    --vendor uses real OUIs which macOS may sometimes reject.
+  * The change does not survive a reboot, and macOS "Private Wi-Fi Address"
+    may revert it on re-association — disable it per-network in
+    System Settings > Wi-Fi if needed.
+  * The original MAC is cached on first use under:
+      \${XDG_STATE_HOME:-\$HOME/.local/state}/macsquerade/<iface>.original
+
+${C_BOLD}TTL NOTES${C_RESET}
+  * Requires sudo (to run 'sysctl -w'). You'll be prompted once.
+  * Sets both IPv4 (net.inet.ip.ttl) and IPv6 (net.inet6.ip6.hlim).
+  * Set to 65 to defeat carrier hotspot/tethering detection: the laptop sends
+    at 65, the phone decrements to 64, so the carrier sees the expected 64.
+  * Ephemeral — a reboot restores the stock TTL (64). Re-run after rebooting.
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# `mac` subcommand
+# ---------------------------------------------------------------------------
+cmd_mac() {
+  local action="" iface="" set_mac="" vendor=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --random)      action="random" ;;
+      --vendor)      vendor=1 ;;
+      --stock)       action="stock" ;;
+      --gui)         GUI=1 ;;
+      --set)         action="set"
+                     # Consume the next arg as the MAC only if it looks like a
+                     # value (not another flag). With no MAC we prompt below.
+                     if [[ -n "${2:-}" && "${2:0:2}" != "--" ]]; then shift; set_mac="$1"; fi ;;
+      --show)        action="show" ;;
+      --interface)   shift; iface="${1:-}"; [[ -n "$iface" ]] || die "mac --interface requires an argument." ;;
+      -h|--help)     usage; exit 0 ;;
+      *)             die "Unknown 'mac' option: $1 (see --help)" ;;
+    esac
+    shift
+  done
+
+  [[ -n "$iface" ]] || iface=$(detect_iface)
+  ifconfig "$iface" >/dev/null 2>&1 || die "Interface '$iface' not found."
+
+  case "$action" in
+    random)
+      local mac
+      if (( vendor )); then mac=$(vendor_mac); else mac=$(rand_mac); fi
+      if (( GUI )); then gui_confirm "Apply this random MAC?"$'\n\n'"$mac" || exit 0; fi
+      apply_mac "$iface" "$mac"
+      ;;
+    stock) restore_stock "$iface" ;;
+    set)
+      local mac
+      if [[ -z "$set_mac" ]]; then
+        if (( GUI )); then
+          set_mac=$(gui_prompt "Enter a MAC address:" "02:11:22:33:44:55") || exit 0
+        elif [[ -t 0 ]]; then
+          read -r -p "Enter MAC (e.g. 02:11:22:33:44:55): " set_mac
+        else
+          die "mac --set requires a MAC argument."
+        fi
+        [[ -n "$set_mac" ]] || { (( GUI )) && gui_error "No MAC entered." || die "No MAC entered."; exit 1; }
+      fi
+      if ! mac=$(normalize_mac "$set_mac"); then
+        (( GUI )) && gui_error "Invalid MAC format: $set_mac" || err "Invalid MAC format: $set_mac"
+        exit 1
+      fi
+      check_mac_quality "$mac"
+      apply_mac "$iface" "$mac"
+      ;;
+    show)  show_status "$iface" ;;
+    "")    die "mac: nothing to do (try 'mac --random', '--stock', '--set <MAC>', or '--show')." ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# `ttl` subcommand
+# ---------------------------------------------------------------------------
+cmd_ttl() {
+  case "${1:-}" in
+    "")            die "ttl: missing argument (try 'ttl <N>', 'ttl --show', or 'ttl --stock')." ;;
+    --show)        show_ttl ;;
+    --stock)       restore_ttl ;;
+    -h|--help)     usage; exit 0 ;;
+    *)             apply_ttl "$1" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing / subcommand dispatch
+# ---------------------------------------------------------------------------
+main() {
+  [[ "$(uname -s)" == "Darwin" ]] || die "This script only supports macOS."
+
+  case "${1:-}" in
+    # No args: render the SwiftBar menu when invoked non-interactively (e.g. by
+    # SwiftBar, which also sets $SWIFTBAR); otherwise show the interactive menu.
+    "")            if [[ -n "${SWIFTBAR:-}" || ! -t 1 ]]; then render_swiftbar
+                   else interactive_menu "$(detect_iface)"; fi ;;
+    swiftbar)      render_swiftbar ;;
+    # Explicit interactive menu — used by the SwiftBar "Open interactive menu…"
+    # item, which can't rely on the no-arg path (SwiftBar exports SWIFTBAR=1 into
+    # the launched Terminal, which would otherwise re-render the menu text).
+    interactive)   interactive_menu "$(detect_iface)" ;;
+    --version)     printf 'macsquerade %s\n' "$VERSION"; exit 0 ;;
+    -h|--help)     usage; exit 0 ;;
+    mac)           shift; cmd_mac "$@" ;;
+    ttl)           shift; cmd_ttl "$@" ;;
+    # Friendly guard for the old flat-flag layout.
+    --random|--vendor|--stock|--set|--show|--interface)
+      die "MAC flags now live under the 'mac' subcommand — try: macsquerade mac $1" ;;
+    *)             die "Unknown command: $1 (see --help)" ;;
+  esac
+}
+
+main "$@"
