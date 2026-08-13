@@ -94,9 +94,37 @@ detect_iface() {
   printf '%s\n' "${iface:-en0}"
 }
 
+# macOS 26 (Tahoe) gates the Wi-Fi MAC behind a per-process privacy check:
+# processes that fail it (SwiftBar plugin renders essentially always do) get
+# this placeholder from ifconfig instead of the real address.
+MAC_PLACEHOLDER="02:00:00:00:00:00"
+
+# The DHCP client's cached packet still exposes the real on-wire MAC as
+# chaddr, unprivileged and fast. Octets print without zero-padding
+# ("fe:fa:db:50:ac:4"), so normalize each back to two digits.
+dhcp_chaddr() {
+  local raw o out=""
+  raw=$(ipconfig getpacket "$1" 2>/dev/null | awk -F' = ' '/^chaddr/{print $2; exit}')
+  [[ -n "$raw" ]] || return 1
+  local IFS=:
+  for o in $raw; do
+    [[ "$o" =~ ^[0-9a-fA-F]{1,2}$ ]] || return 1
+    out+=$(printf '%02x:' "0x$o")
+  done
+  [[ ${#out} -eq 18 ]] || return 1
+  printf '%s\n' "${out%:}"
+}
+
 # Current MAC currently bound to the interface (the spoofed one, if any).
+# Falls back to the DHCP chaddr when the privacy placeholder comes back;
+# still returns the placeholder if no fallback source is available.
 current_mac() {
-  ifconfig "$1" 2>/dev/null | awk '/[[:space:]]ether /{print $2; exit}'
+  local mac
+  mac=$(ifconfig "$1" 2>/dev/null | awk '/[[:space:]]ether /{print $2; exit}')
+  if [[ "$mac" == "$MAC_PLACEHOLDER" ]]; then
+    mac=$(dhcp_chaddr "$1") || mac="$MAC_PLACEHOLDER"
+  fi
+  printf '%s\n' "$mac"
 }
 
 # Factory/hardware MAC as macOS reports it.
@@ -379,8 +407,14 @@ render_swiftbar() {
   fac=$(factory_mac "$iface")
   ttl4=$(get_ttl4)
 
+  # An unresolved privacy placeholder is "unknown", not a spoof — don't let it
+  # light up the * indicator or masquerade as a real address in the menu.
+  if [[ "$cur" == "$MAC_PLACEHOLDER" ]]; then
+    cur="hidden by macOS"
+  fi
+
   local spoofed=0
-  [[ -n "$fac" && -n "$cur" && "$cur" != "$fac" ]] && spoofed=1
+  [[ -n "$fac" && -n "$cur" && "$cur" != "$fac" && "$cur" != "hidden by macOS" ]] && spoofed=1
 
   # Menu-bar title: antenna icon, with a "*" when MAC is spoofed or TTL != stock.
   if (( spoofed )) || [[ -n "$ttl4" && "$ttl4" != "$TTL_STOCK" ]]; then
